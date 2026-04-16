@@ -1,0 +1,206 @@
+package ddreceiver
+
+import (
+	"compress/gzip"
+	"context"
+	"encoding/json"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"time"
+
+	"prism/internal/domain"
+	"prism/internal/ports"
+)
+
+// MaxBodySize is the maximum allowed request body size (10 MB).
+const MaxBodySize = 10 * 1024 * 1024
+
+// Option configures the Server.
+type Option func(*Server)
+
+// WithReadTimeout sets the HTTP server read timeout.
+func WithReadTimeout(d time.Duration) Option {
+	return func(s *Server) { s.readTimeout = d }
+}
+
+// WithWriteTimeout sets the HTTP server write timeout.
+func WithWriteTimeout(d time.Duration) Option {
+	return func(s *Server) { s.writeTimeout = d }
+}
+
+// Server is the HTTP server that receives Datadog trace payloads.
+type Server struct {
+	addr         string
+	ingester     ports.TraceIngester
+	logger       *slog.Logger
+	server       *http.Server
+	readTimeout  time.Duration
+	writeTimeout time.Duration
+}
+
+// New creates a new Server with the given address, ingester, logger, and options.
+func New(addr string, ingester ports.TraceIngester, logger *slog.Logger, opts ...Option) *Server {
+	s := &Server{
+		addr:     addr,
+		ingester: ingester,
+		logger:   logger,
+	}
+
+	for _, opt := range opts {
+		opt(s)
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /info", s.handleInfo)
+	mux.HandleFunc("GET /health", s.handleHealth)
+	mux.HandleFunc("PUT /v0.4/traces", s.handleV04Traces)
+	mux.HandleFunc("POST /v0.4/traces", s.handleV04Traces)
+	mux.HandleFunc("PUT /v1.0/traces", s.handleV10Traces)
+	mux.HandleFunc("POST /v1.0/traces", s.handleV10Traces)
+	mux.HandleFunc("PUT /v0.6/stats", s.handleStats)
+	mux.HandleFunc("POST /v0.6/stats", s.handleStats)
+
+	s.server = &http.Server{
+		Addr:         addr,
+		Handler:      loggingMiddleware(logger, mux),
+		ReadTimeout:  s.readTimeout,
+		WriteTimeout: s.writeTimeout,
+	}
+
+	return s
+}
+
+// Start begins listening in a background goroutine.
+func (s *Server) Start() error {
+	ln, err := net.Listen("tcp", s.addr)
+	if err != nil {
+		return err
+	}
+	s.logger.Info("ddreceiver listening", "addr", ln.Addr().String())
+
+	go func() {
+		if err := s.server.Serve(ln); err != nil && err != http.ErrServerClosed {
+			s.logger.Error("server error", "error", err)
+		}
+	}()
+	return nil
+}
+
+// Shutdown gracefully shuts down the server.
+func (s *Server) Shutdown(ctx context.Context) error {
+	return s.server.Shutdown(ctx)
+}
+
+func (s *Server) handleInfo(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(DefaultInfoResponse())
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
+	w.WriteHeader(http.StatusOK)
+}
+
+// decompressBody returns a reader that transparently decompresses gzip
+// bodies based on the Content-Encoding header.
+func decompressBody(r *http.Request, body io.Reader) (io.ReadCloser, error) {
+	if r.Header.Get("Content-Encoding") == "gzip" {
+		gz, err := gzip.NewReader(body)
+		if err != nil {
+			return nil, err
+		}
+		return gz, nil
+	}
+	return io.NopCloser(body), nil
+}
+
+func (s *Server) handleV04Traces(w http.ResponseWriter, r *http.Request) {
+	body := http.MaxBytesReader(w, r.Body, MaxBodySize)
+	defer body.Close()
+
+	reader, err := decompressBody(r, body)
+	if err != nil {
+		DecodeErrorsTotal.WithLabelValues("v0.4").Inc()
+		http.Error(w, "gzip decompress error: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	defer reader.Close()
+
+	traces, err := DecodeV04(reader)
+	if err != nil {
+		DecodeErrorsTotal.WithLabelValues("v0.4").Inc()
+		http.Error(w, "decode error: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	batch := domain.TraceBatch{
+		Traces:         traces,
+		TracerLanguage: r.Header.Get("Datadog-Meta-Lang"),
+		TracerVersion:  r.Header.Get("Datadog-Meta-Tracer-Version"),
+		LanguageVersion: r.Header.Get("Datadog-Meta-Lang-Version"),
+		RuntimeID:      r.Header.Get("Datadog-Meta-Lang-Interpreter"),
+		ContainerID:    r.Header.Get("Datadog-Container-ID"),
+		Hostname:       r.Header.Get("Datadog-Meta-Hostname"),
+	}
+
+	TracesReceivedTotal.WithLabelValues("v0.4").Add(float64(len(traces)))
+	SpansReceivedTotal.Add(float64(batch.TotalSpans()))
+
+	if err := s.ingester.Ingest(r.Context(), batch); err != nil {
+		s.logger.Error("ingest error", "error", err)
+		http.Error(w, "ingest error", http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(DefaultTraceResponse())
+}
+
+func (s *Server) handleV10Traces(w http.ResponseWriter, r *http.Request) {
+	body := http.MaxBytesReader(w, r.Body, MaxBodySize)
+	defer body.Close()
+
+	reader, err := decompressBody(r, body)
+	if err != nil {
+		DecodeErrorsTotal.WithLabelValues("v1.0").Inc()
+		http.Error(w, "gzip decompress error: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	defer reader.Close()
+
+	batch, err := DecodeV10(reader)
+	if err != nil {
+		DecodeErrorsTotal.WithLabelValues("v1.0").Inc()
+		http.Error(w, "decode error: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	// Supplement from headers if v1.0 payload fields are empty
+	if batch.TracerLanguage == "" {
+		batch.TracerLanguage = r.Header.Get("Datadog-Meta-Lang")
+	}
+	if batch.TracerVersion == "" {
+		batch.TracerVersion = r.Header.Get("Datadog-Meta-Tracer-Version")
+	}
+
+	TracesReceivedTotal.WithLabelValues("v1.0").Add(float64(len(batch.Traces)))
+	SpansReceivedTotal.Add(float64(batch.TotalSpans()))
+
+	if err := s.ingester.Ingest(r.Context(), batch); err != nil {
+		s.logger.Error("ingest error", "error", err)
+		http.Error(w, "ingest error", http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(DefaultTraceResponse())
+}
+
+func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
+	// Accept and discard stats payload, but limit the read to prevent abuse.
+	body := http.MaxBytesReader(w, r.Body, MaxBodySize)
+	io.Copy(io.Discard, body)
+	body.Close()
+	w.WriteHeader(http.StatusOK)
+}

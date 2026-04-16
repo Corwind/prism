@@ -1,0 +1,295 @@
+package ddreceiver
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"encoding/json"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"testing"
+
+	"prism/internal/domain"
+
+	"github.com/vmihailenco/msgpack/v5"
+)
+
+// mockIngester records calls to Ingest for test assertions.
+type mockIngester struct {
+	mu      sync.Mutex
+	batches []domain.TraceBatch
+	err     error
+}
+
+func (m *mockIngester) Ingest(_ context.Context, batch domain.TraceBatch) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.batches = append(m.batches, batch)
+	return m.err
+}
+
+func (m *mockIngester) lastBatch() domain.TraceBatch {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.batches) == 0 {
+		return domain.TraceBatch{}
+	}
+	return m.batches[len(m.batches)-1]
+}
+
+func (m *mockIngester) callCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.batches)
+}
+
+func newTestServer(t *testing.T, ingester *mockIngester) *Server {
+	t.Helper()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	return New(":0", ingester, logger)
+}
+
+func TestServer_GetInfo(t *testing.T) {
+	ingester := &mockIngester{}
+	srv := newTestServer(t, ingester)
+
+	req := httptest.NewRequest(http.MethodGet, "/info", nil)
+	w := httptest.NewRecorder()
+	srv.server.Handler.ServeHTTP(w, req)
+
+	resp := w.Result()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200, got %d", resp.StatusCode)
+	}
+
+	var info InfoResponse
+	if err := json.NewDecoder(resp.Body).Decode(&info); err != nil {
+		t.Fatalf("failed to decode info response: %v", err)
+	}
+
+	if len(info.Endpoints) != 3 {
+		t.Errorf("expected 3 endpoints, got %d", len(info.Endpoints))
+	}
+	if !info.ClientDropP0s {
+		t.Error("expected client_drop_p0s to be true")
+	}
+	if !info.SpanMetaStructs {
+		t.Error("expected span_meta_structs to be true")
+	}
+	if !info.SpanEvents {
+		t.Error("expected span_events to be true")
+	}
+	if info.ObfuscationVersion != 1 {
+		t.Errorf("expected obfuscation_version 1, got %d", info.ObfuscationVersion)
+	}
+}
+
+func TestServer_GetHealth(t *testing.T) {
+	ingester := &mockIngester{}
+	srv := newTestServer(t, ingester)
+
+	req := httptest.NewRequest(http.MethodGet, "/health", nil)
+	w := httptest.NewRecorder()
+	srv.server.Handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", w.Code)
+	}
+}
+
+func TestServer_PostV04Traces(t *testing.T) {
+	ingester := &mockIngester{}
+	srv := newTestServer(t, ingester)
+
+	payload := encodeV04Payload([][]map[string]any{
+		{
+			{
+				"name": "http.request", "service": "web-app",
+				"resource": "/api/users", "type": "web",
+				"trace_id": uint64(12345), "span_id": uint64(67890),
+				"parent_id": uint64(0), "start": int64(1700000000000000000),
+				"duration": int64(50000000), "error": int32(0),
+				"meta":    map[string]string{},
+				"metrics": map[string]float64{},
+			},
+		},
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "/v0.4/traces", bytes.NewReader(payload))
+	req.Header.Set("Content-Type", "application/msgpack")
+	req.Header.Set("Datadog-Meta-Lang", "go")
+	req.Header.Set("Datadog-Meta-Tracer-Version", "v2.7.1")
+	w := httptest.NewRecorder()
+	srv.server.Handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d; body: %s", w.Code, w.Body.String())
+	}
+
+	var traceResp TraceResponse
+	if err := json.NewDecoder(w.Body).Decode(&traceResp); err != nil {
+		t.Fatalf("failed to decode trace response: %v", err)
+	}
+	if traceResp.RateByService == nil {
+		t.Error("expected non-nil rate_by_service")
+	}
+
+	if ingester.callCount() != 1 {
+		t.Fatalf("expected Ingest called once, got %d", ingester.callCount())
+	}
+	batch := ingester.lastBatch()
+	if len(batch.Traces) != 1 {
+		t.Errorf("expected 1 trace in batch, got %d", len(batch.Traces))
+	}
+	if batch.TracerLanguage != "go" {
+		t.Errorf("expected tracer language 'go', got %q", batch.TracerLanguage)
+	}
+}
+
+func TestServer_PutV04Traces(t *testing.T) {
+	ingester := &mockIngester{}
+	srv := newTestServer(t, ingester)
+
+	payload := encodeV04Payload([][]map[string]any{
+		{
+			{
+				"name": "op", "service": "svc", "resource": "r",
+				"type": "", "trace_id": uint64(1), "span_id": uint64(2),
+				"parent_id": uint64(0), "start": int64(1000),
+				"duration": int64(100), "error": int32(0),
+			},
+		},
+	})
+
+	req := httptest.NewRequest(http.MethodPut, "/v0.4/traces", bytes.NewReader(payload))
+	w := httptest.NewRecorder()
+	srv.server.Handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d; body: %s", w.Code, w.Body.String())
+	}
+}
+
+func TestServer_PostV06Stats(t *testing.T) {
+	ingester := &mockIngester{}
+	srv := newTestServer(t, ingester)
+
+	// Stats endpoint should accept and discard body
+	body := []byte("some stats payload")
+	req := httptest.NewRequest(http.MethodPost, "/v0.6/stats", bytes.NewReader(body))
+	w := httptest.NewRecorder()
+	srv.server.Handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", w.Code)
+	}
+}
+
+func TestServer_PostV04Traces_Gzip(t *testing.T) {
+	ingester := &mockIngester{}
+	srv := newTestServer(t, ingester)
+
+	payload := encodeV04Payload([][]map[string]any{
+		{
+			{
+				"name": "http.request", "service": "web-app",
+				"resource": "/api/users", "type": "web",
+				"trace_id": uint64(12345), "span_id": uint64(67890),
+				"parent_id": uint64(0), "start": int64(1700000000000000000),
+				"duration": int64(50000000), "error": int32(0),
+				"meta":    map[string]string{},
+				"metrics": map[string]float64{},
+			},
+		},
+	})
+
+	// Gzip-compress the payload
+	var compressed bytes.Buffer
+	gz := gzip.NewWriter(&compressed)
+	gz.Write(payload)
+	gz.Close()
+
+	req := httptest.NewRequest(http.MethodPut, "/v0.4/traces", &compressed)
+	req.Header.Set("Content-Type", "application/msgpack")
+	req.Header.Set("Content-Encoding", "gzip")
+	req.Header.Set("Datadog-Meta-Lang", "go")
+	w := httptest.NewRecorder()
+	srv.server.Handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200 for gzip payload, got %d; body: %s", w.Code, w.Body.String())
+	}
+
+	if ingester.callCount() != 1 {
+		t.Fatalf("expected Ingest called once, got %d", ingester.callCount())
+	}
+	batch := ingester.lastBatch()
+	if len(batch.Traces) != 1 {
+		t.Errorf("expected 1 trace, got %d", len(batch.Traces))
+	}
+	if batch.Traces[0].Spans[0].Name != "http.request" {
+		t.Errorf("expected span name 'http.request', got %q", batch.Traces[0].Spans[0].Name)
+	}
+}
+
+func TestServer_PostV04Traces_InvalidMsgpack(t *testing.T) {
+	ingester := &mockIngester{}
+	srv := newTestServer(t, ingester)
+
+	req := httptest.NewRequest(http.MethodPost, "/v0.4/traces", bytes.NewReader([]byte("not msgpack")))
+	w := httptest.NewRecorder()
+	srv.server.Handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400, got %d", w.Code)
+	}
+}
+
+func TestServer_PostV10Traces(t *testing.T) {
+	ingester := &mockIngester{}
+	srv := newTestServer(t, ingester)
+
+	// Build a minimal v1.0 payload
+	var buf bytes.Buffer
+	enc := msgpack.NewEncoder(&buf)
+	// Map with 2 keys: language(3) and chunks(11)
+	_ = enc.EncodeMapLen(2)
+	_ = enc.EncodeInt(3)
+	_ = enc.EncodeString("go")
+	_ = enc.EncodeInt(11)
+	// chunks array with 1 chunk
+	_ = enc.EncodeArrayLen(1)
+	// chunk map with 1 key: spans(1)
+	_ = enc.EncodeMapLen(1)
+	_ = enc.EncodeInt(1)
+	// spans array with 1 span
+	_ = enc.EncodeArrayLen(1)
+	// span map
+	spanFields := map[string]any{
+		"name": "op", "service": "svc", "resource": "r",
+		"type": "", "trace_id": uint64(1), "span_id": uint64(2),
+		"parent_id": uint64(0), "start": int64(1000),
+		"duration": int64(100), "error": int32(0),
+	}
+	_ = enc.EncodeMapLen(len(spanFields))
+	for k, v := range spanFields {
+		_ = enc.EncodeString(k)
+		_ = enc.Encode(v)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/v1.0/traces", &buf)
+	req.Header.Set("Content-Type", "application/msgpack")
+	w := httptest.NewRecorder()
+	srv.server.Handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d; body: %s", w.Code, w.Body.String())
+	}
+
+	if ingester.callCount() != 1 {
+		t.Fatalf("expected Ingest called once, got %d", ingester.callCount())
+	}
+}
