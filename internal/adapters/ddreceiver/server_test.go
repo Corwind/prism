@@ -13,8 +13,6 @@ import (
 	"testing"
 
 	"prism/internal/domain"
-
-	"github.com/vmihailenco/msgpack/v5"
 )
 
 // mockIngester records calls to Ingest for test assertions.
@@ -252,35 +250,24 @@ func TestServer_PostV10Traces(t *testing.T) {
 	ingester := &mockIngester{}
 	srv := newTestServer(t, ingester)
 
-	// Build a minimal v1.0 payload
-	var buf bytes.Buffer
-	enc := msgpack.NewEncoder(&buf)
-	// Map with 2 keys: language(3) and chunks(11)
-	_ = enc.EncodeMapLen(2)
-	_ = enc.EncodeInt(3)
-	_ = enc.EncodeString("go")
-	_ = enc.EncodeInt(11)
-	// chunks array with 1 chunk
-	_ = enc.EncodeArrayLen(1)
-	// chunk map with 1 key: spans(1)
-	_ = enc.EncodeMapLen(1)
-	_ = enc.EncodeInt(1)
-	// spans array with 1 span
-	_ = enc.EncodeArrayLen(1)
-	// span map
-	spanFields := map[string]any{
-		"name": "op", "service": "svc", "resource": "r",
-		"type": "", "trace_id": uint64(1), "span_id": uint64(2),
-		"parent_id": uint64(0), "start": int64(1000),
-		"duration": int64(100), "error": int32(0),
-	}
-	_ = enc.EncodeMapLen(len(spanFields))
-	for k, v := range spanFields {
-		_ = enc.EncodeString(k)
-		_ = enc.Encode(v)
-	}
+	// Build a minimal v1.0 payload using the streaming-string wire format.
+	payload := encodeV10(t, testV10Payload{
+		LanguageName: "go",
+		Chunks: []testV10Chunk{
+			{
+				HasPriority: true, Priority: 1,
+				HasTraceID: true, TraceIDLow: 12345,
+				Spans: []testV10Span{
+					{
+						Service: "svc", Name: "op", Resource: "r",
+						SpanID: 2, Start: 1000, Duration: 100,
+					},
+				},
+			},
+		},
+	})
 
-	req := httptest.NewRequest(http.MethodPost, "/v1.0/traces", &buf)
+	req := httptest.NewRequest(http.MethodPost, "/v1.0/traces", bytes.NewReader(payload))
 	req.Header.Set("Content-Type", "application/msgpack")
 	w := httptest.NewRecorder()
 	srv.server.Handler.ServeHTTP(w, req)
@@ -291,5 +278,54 @@ func TestServer_PostV10Traces(t *testing.T) {
 
 	if ingester.callCount() != 1 {
 		t.Fatalf("expected Ingest called once, got %d", ingester.callCount())
+	}
+	batch := ingester.lastBatch()
+	if len(batch.Traces) != 1 {
+		t.Fatalf("expected 1 trace in batch, got %d", len(batch.Traces))
+	}
+	if batch.Traces[0].Spans[0].Name != "op" {
+		t.Errorf("expected span name 'op', got %q", batch.Traces[0].Spans[0].Name)
+	}
+	if batch.Traces[0].TraceID.Low != 12345 {
+		t.Errorf("expected trace ID 12345, got %d", batch.Traces[0].TraceID.Low)
+	}
+}
+
+func TestServer_GetRemoteConfig(t *testing.T) {
+	ingester := &mockIngester{}
+	srv := newTestServer(t, ingester)
+
+	req := httptest.NewRequest(http.MethodGet, "/v0.7/config", nil)
+	w := httptest.NewRecorder()
+	srv.server.Handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", w.Code)
+	}
+	if got := w.Header().Get("Content-Type"); got != "application/json" {
+		t.Errorf("Content-Type = %q, want application/json", got)
+	}
+	var body map[string]any
+	if err := json.NewDecoder(w.Body).Decode(&body); err != nil {
+		t.Fatalf("failed to decode response: %v", err)
+	}
+	if _, ok := body["client_configs"]; !ok {
+		t.Errorf("response missing client_configs key: %v", body)
+	}
+}
+
+func TestServer_PostRemoteConfig(t *testing.T) {
+	ingester := &mockIngester{}
+	srv := newTestServer(t, ingester)
+
+	// Tracers POST a client-state payload (opaque JSON) here.
+	req := httptest.NewRequest(http.MethodPost, "/v0.7/config",
+		bytes.NewReader([]byte(`{"client":{"id":"abc"}}`)))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	srv.server.Handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", w.Code)
 	}
 }
