@@ -98,9 +98,19 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	return s.server.Shutdown(ctx)
 }
 
+// logClose closes c and logs any error at warn level. Close errors on
+// already-consumed HTTP bodies are usually benign but can flag resource leaks.
+func (s *Server) logClose(resource string, c io.Closer) {
+	if err := c.Close(); err != nil {
+		s.logger.Warn("close failed", "resource", resource, "error", err)
+	}
+}
+
 func (s *Server) handleInfo(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(DefaultInfoResponse())
+	if err := json.NewEncoder(w).Encode(DefaultInfoResponse()); err != nil {
+		s.logger.Warn("write /info response failed", "error", err)
+	}
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
@@ -122,7 +132,7 @@ func decompressBody(r *http.Request, body io.Reader) (io.ReadCloser, error) {
 
 func (s *Server) handleV04Traces(w http.ResponseWriter, r *http.Request) {
 	body := http.MaxBytesReader(w, r.Body, MaxBodySize)
-	defer func() { _ = body.Close() }()
+	defer s.logClose("request body", body)
 
 	reader, err := decompressBody(r, body)
 	if err != nil {
@@ -130,7 +140,7 @@ func (s *Server) handleV04Traces(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "gzip decompress error: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-	defer func() { _ = reader.Close() }()
+	defer s.logClose("decompress reader", reader)
 
 	traces, err := DecodeV04(reader)
 	if err != nil {
@@ -159,12 +169,14 @@ func (s *Server) handleV04Traces(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(DefaultTraceResponse())
+	if err := json.NewEncoder(w).Encode(DefaultTraceResponse()); err != nil {
+		s.logger.Warn("write v0.4 trace response failed", "error", err)
+	}
 }
 
 func (s *Server) handleV10Traces(w http.ResponseWriter, r *http.Request) {
 	body := http.MaxBytesReader(w, r.Body, MaxBodySize)
-	defer func() { _ = body.Close() }()
+	defer s.logClose("request body", body)
 
 	reader, err := decompressBody(r, body)
 	if err != nil {
@@ -172,7 +184,7 @@ func (s *Server) handleV10Traces(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "gzip decompress error: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-	defer func() { _ = reader.Close() }()
+	defer s.logClose("decompress reader", reader)
 
 	batch, err := DecodeV10(reader)
 	if err != nil {
@@ -199,14 +211,17 @@ func (s *Server) handleV10Traces(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(DefaultTraceResponse())
+	if err := json.NewEncoder(w).Encode(DefaultTraceResponse()); err != nil {
+		s.logger.Warn("write v1.0 trace response failed", "error", err)
+	}
 }
 
 func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 	// Accept and discard stats payload, but limit the read to prevent abuse.
+	// Copy/Close errors here are informational only — we always ack with 200.
 	body := http.MaxBytesReader(w, r.Body, MaxBodySize)
 	_, _ = io.Copy(io.Discard, body)
-	_ = body.Close()
+	defer s.logClose("stats body", body)
 	w.WriteHeader(http.StatusOK)
 }
 
@@ -217,9 +232,11 @@ func (s *Server) handleRemoteConfig(w http.ResponseWriter, r *http.Request) {
 	// Drain the body (tracers POST a client-state payload here) without parsing it.
 	body := http.MaxBytesReader(w, r.Body, MaxBodySize)
 	_, _ = io.Copy(io.Discard, body)
-	_ = body.Close()
+	defer s.logClose("remote config body", body)
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte(`{"targets":"","target_files":[],"client_configs":[]}`))
+	if _, err := w.Write([]byte(`{"targets":"","target_files":[],"client_configs":[]}`)); err != nil {
+		s.logger.Warn("write /v0.7/config response failed", "error", err)
+	}
 }
