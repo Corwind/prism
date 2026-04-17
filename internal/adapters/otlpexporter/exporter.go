@@ -152,7 +152,11 @@ func (e *Exporter) doSend(ctx context.Context, body []byte) error {
 		// Network errors are retryable.
 		return &retryableError{err: err}
 	}
-	defer resp.Body.Close()
+	defer func() {
+		if cerr := resp.Body.Close(); cerr != nil {
+			e.logger.Warn("otlp response body close failed", "error", cerr)
+		}
+	}()
 
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		return nil

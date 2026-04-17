@@ -2,6 +2,7 @@ package otlpgrpcexporter
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
@@ -88,11 +89,18 @@ func startMockServer(t *testing.T, svc *mockTraceService) (string, func()) {
 	srv := grpc.NewServer()
 	coltracepb.RegisterTraceServiceServer(srv, svc)
 
-	go srv.Serve(ln)
+	go func() {
+		// Serve returns grpc.ErrServerStopped after GracefulStop; that's expected.
+		if err := srv.Serve(ln); err != nil && err != grpc.ErrServerStopped {
+			t.Errorf("mock grpc server: %v", err)
+		}
+	}()
 
 	return ln.Addr().String(), func() {
 		srv.GracefulStop()
-		ln.Close()
+		if err := ln.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			t.Errorf("listener close: %v", err)
+		}
 	}
 }
 
@@ -108,7 +116,11 @@ func TestExport_Success(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New() error = %v", err)
 	}
-	defer exporter.Shutdown(context.Background())
+	defer func() {
+		if serr := exporter.Shutdown(context.Background()); serr != nil {
+			t.Errorf("exporter shutdown: %v", serr)
+		}
+	}()
 
 	if err := exporter.Export(context.Background(), testBatch()); err != nil {
 		t.Fatalf("Export() error = %v", err)
@@ -139,7 +151,11 @@ func TestExport_VerifiesProtobufContent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New() error = %v", err)
 	}
-	defer exporter.Shutdown(context.Background())
+	defer func() {
+		if serr := exporter.Shutdown(context.Background()); serr != nil {
+			t.Errorf("exporter shutdown: %v", serr)
+		}
+	}()
 
 	batch := testBatch()
 	if err := exporter.Export(context.Background(), batch); err != nil {
@@ -180,7 +196,11 @@ func TestExport_EmptyBatch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New() error = %v", err)
 	}
-	defer exporter.Shutdown(context.Background())
+	defer func() {
+		if serr := exporter.Shutdown(context.Background()); serr != nil {
+			t.Errorf("exporter shutdown: %v", serr)
+		}
+	}()
 
 	if err := exporter.Export(context.Background(), domain.TraceBatch{}); err != nil {
 		t.Fatalf("Export() error = %v", err)
@@ -205,7 +225,11 @@ func TestExport_ServerError(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New() error = %v", err)
 	}
-	defer exporter.Shutdown(context.Background())
+	defer func() {
+		if serr := exporter.Shutdown(context.Background()); serr != nil {
+			t.Errorf("exporter shutdown: %v", serr)
+		}
+	}()
 
 	err = exporter.Export(context.Background(), testBatch())
 	if err == nil {
@@ -227,7 +251,11 @@ func TestExport_ContextCancellation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New() error = %v", err)
 	}
-	defer exporter.Shutdown(context.Background())
+	defer func() {
+		if serr := exporter.Shutdown(context.Background()); serr != nil {
+			t.Errorf("exporter shutdown: %v", serr)
+		}
+	}()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
@@ -242,6 +270,7 @@ func TestExport_ConnectionFailure(t *testing.T) {
 	// Point at an address with nothing listening.
 	exporter, err := New("127.0.0.1:1", testLogger(),
 		WithInsecure(),
+		//nolint:staticcheck // WithBlock/WithTimeout drive the connection-failure assertions below.
 		WithDialOptions(grpc.WithBlock(), grpc.WithTimeout(500*time.Millisecond)),
 	)
 	// Connection failure might happen at New() or at Export() depending on dial behavior.
@@ -249,7 +278,11 @@ func TestExport_ConnectionFailure(t *testing.T) {
 		// Acceptable — can't connect.
 		return
 	}
-	defer exporter.Shutdown(context.Background())
+	defer func() {
+		if serr := exporter.Shutdown(context.Background()); serr != nil {
+			t.Errorf("exporter shutdown: %v", serr)
+		}
+	}()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
 	defer cancel()
@@ -286,7 +319,11 @@ func TestWithInsecure(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New() with WithInsecure error = %v", err)
 	}
-	defer exporter.Shutdown(context.Background())
+	defer func() {
+		if serr := exporter.Shutdown(context.Background()); serr != nil {
+			t.Errorf("exporter shutdown: %v", serr)
+		}
+	}()
 
 	if err := exporter.Export(context.Background(), testBatch()); err != nil {
 		t.Fatalf("Export() error = %v", err)
@@ -302,7 +339,11 @@ func TestResourceGroupingViaGRPC(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New() error = %v", err)
 	}
-	defer exporter.Shutdown(context.Background())
+	defer func() {
+		if serr := exporter.Shutdown(context.Background()); serr != nil {
+			t.Errorf("exporter shutdown: %v", serr)
+		}
+	}()
 
 	batch := domain.TraceBatch{
 		Traces: []domain.Trace{

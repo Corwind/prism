@@ -207,8 +207,12 @@ func TestServer_PostV04Traces_Gzip(t *testing.T) {
 	// Gzip-compress the payload
 	var compressed bytes.Buffer
 	gz := gzip.NewWriter(&compressed)
-	gz.Write(payload)
-	gz.Close()
+	if _, err := gz.Write(payload); err != nil {
+		t.Fatalf("gzip write: %v", err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatalf("gzip close: %v", err)
+	}
 
 	req := httptest.NewRequest(http.MethodPut, "/v0.4/traces", &compressed)
 	req.Header.Set("Content-Type", "application/msgpack")
