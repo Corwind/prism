@@ -61,6 +61,11 @@ func New(addr string, ingester ports.TraceIngester, logger *slog.Logger, opts ..
 	mux.HandleFunc("POST /v1.0/traces", s.handleV10Traces)
 	mux.HandleFunc("PUT /v0.6/stats", s.handleStats)
 	mux.HandleFunc("POST /v0.6/stats", s.handleStats)
+	// Remote Configuration: tracers poll this endpoint for dynamic config
+	// updates. We don't serve remote config, so respond with a well-formed
+	// empty payload rather than 404 (which makes tracers log errors).
+	mux.HandleFunc("GET /v0.7/config", s.handleRemoteConfig)
+	mux.HandleFunc("POST /v0.7/config", s.handleRemoteConfig)
 
 	s.server = &http.Server{
 		Addr:         addr,
@@ -203,4 +208,18 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 	io.Copy(io.Discard, body)
 	body.Close()
 	w.WriteHeader(http.StatusOK)
+}
+
+// handleRemoteConfig responds to the Remote Configuration polling endpoint.
+// Prism does not serve dynamic configuration, so we reply with a well-formed
+// empty payload that tracers accept as "no updates available".
+func (s *Server) handleRemoteConfig(w http.ResponseWriter, r *http.Request) {
+	// Drain the body (tracers POST a client-state payload here) without parsing it.
+	body := http.MaxBytesReader(w, r.Body, MaxBodySize)
+	io.Copy(io.Discard, body)
+	body.Close()
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(`{"targets":"","target_files":[],"client_configs":[]}`))
 }
