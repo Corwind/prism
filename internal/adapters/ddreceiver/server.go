@@ -100,7 +100,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 
 func (s *Server) handleInfo(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(DefaultInfoResponse())
+	_ = json.NewEncoder(w).Encode(DefaultInfoResponse())
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
@@ -122,7 +122,7 @@ func decompressBody(r *http.Request, body io.Reader) (io.ReadCloser, error) {
 
 func (s *Server) handleV04Traces(w http.ResponseWriter, r *http.Request) {
 	body := http.MaxBytesReader(w, r.Body, MaxBodySize)
-	defer body.Close()
+	defer func() { _ = body.Close() }()
 
 	reader, err := decompressBody(r, body)
 	if err != nil {
@@ -130,7 +130,7 @@ func (s *Server) handleV04Traces(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "gzip decompress error: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-	defer reader.Close()
+	defer func() { _ = reader.Close() }()
 
 	traces, err := DecodeV04(reader)
 	if err != nil {
@@ -159,12 +159,12 @@ func (s *Server) handleV04Traces(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(DefaultTraceResponse())
+	_ = json.NewEncoder(w).Encode(DefaultTraceResponse())
 }
 
 func (s *Server) handleV10Traces(w http.ResponseWriter, r *http.Request) {
 	body := http.MaxBytesReader(w, r.Body, MaxBodySize)
-	defer body.Close()
+	defer func() { _ = body.Close() }()
 
 	reader, err := decompressBody(r, body)
 	if err != nil {
@@ -172,7 +172,7 @@ func (s *Server) handleV10Traces(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "gzip decompress error: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-	defer reader.Close()
+	defer func() { _ = reader.Close() }()
 
 	batch, err := DecodeV10(reader)
 	if err != nil {
@@ -199,14 +199,14 @@ func (s *Server) handleV10Traces(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(DefaultTraceResponse())
+	_ = json.NewEncoder(w).Encode(DefaultTraceResponse())
 }
 
 func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 	// Accept and discard stats payload, but limit the read to prevent abuse.
 	body := http.MaxBytesReader(w, r.Body, MaxBodySize)
-	io.Copy(io.Discard, body)
-	body.Close()
+	_, _ = io.Copy(io.Discard, body)
+	_ = body.Close()
 	w.WriteHeader(http.StatusOK)
 }
 
@@ -216,8 +216,8 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleRemoteConfig(w http.ResponseWriter, r *http.Request) {
 	// Drain the body (tracers POST a client-state payload here) without parsing it.
 	body := http.MaxBytesReader(w, r.Body, MaxBodySize)
-	io.Copy(io.Discard, body)
-	body.Close()
+	_, _ = io.Copy(io.Discard, body)
+	_ = body.Close()
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)

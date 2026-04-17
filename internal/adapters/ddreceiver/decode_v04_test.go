@@ -9,18 +9,6 @@ import (
 	"github.com/vmihailenco/msgpack/v5"
 )
 
-// encodeDDSpan is a helper that produces a msgpack-encoded DD v0.4 span map.
-func encodeDDSpan(fields map[string]any) []byte {
-	var buf bytes.Buffer
-	enc := msgpack.NewEncoder(&buf)
-	_ = enc.EncodeMapLen(len(fields))
-	for k, v := range fields {
-		_ = enc.EncodeString(k)
-		_ = enc.Encode(v)
-	}
-	return buf.Bytes()
-}
-
 // encodeV04Payload encodes a full v0.4 payload: array of traces, each trace an array of span maps.
 func encodeV04Payload(traces [][]map[string]any) []byte {
 	var buf bytes.Buffer
@@ -271,9 +259,6 @@ func TestDecodeV04_NilMetaMetrics(t *testing.T) {
 	}
 
 	s := traces[0].Spans[0]
-	if s.Attributes != nil && len(s.Attributes) > 0 {
-		// Nil or empty is fine
-	}
 	if s.Name != "bare" {
 		t.Errorf("expected name 'bare', got %s", s.Name)
 	}

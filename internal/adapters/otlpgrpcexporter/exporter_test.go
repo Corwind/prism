@@ -88,11 +88,11 @@ func startMockServer(t *testing.T, svc *mockTraceService) (string, func()) {
 	srv := grpc.NewServer()
 	coltracepb.RegisterTraceServiceServer(srv, svc)
 
-	go srv.Serve(ln)
+	go func() { _ = srv.Serve(ln) }()
 
 	return ln.Addr().String(), func() {
 		srv.GracefulStop()
-		ln.Close()
+		_ = ln.Close()
 	}
 }
 
@@ -108,7 +108,7 @@ func TestExport_Success(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New() error = %v", err)
 	}
-	defer exporter.Shutdown(context.Background())
+	defer func() { _ = exporter.Shutdown(context.Background()) }()
 
 	if err := exporter.Export(context.Background(), testBatch()); err != nil {
 		t.Fatalf("Export() error = %v", err)
@@ -139,7 +139,7 @@ func TestExport_VerifiesProtobufContent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New() error = %v", err)
 	}
-	defer exporter.Shutdown(context.Background())
+	defer func() { _ = exporter.Shutdown(context.Background()) }()
 
 	batch := testBatch()
 	if err := exporter.Export(context.Background(), batch); err != nil {
@@ -180,7 +180,7 @@ func TestExport_EmptyBatch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New() error = %v", err)
 	}
-	defer exporter.Shutdown(context.Background())
+	defer func() { _ = exporter.Shutdown(context.Background()) }()
 
 	if err := exporter.Export(context.Background(), domain.TraceBatch{}); err != nil {
 		t.Fatalf("Export() error = %v", err)
@@ -205,7 +205,7 @@ func TestExport_ServerError(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New() error = %v", err)
 	}
-	defer exporter.Shutdown(context.Background())
+	defer func() { _ = exporter.Shutdown(context.Background()) }()
 
 	err = exporter.Export(context.Background(), testBatch())
 	if err == nil {
@@ -227,7 +227,7 @@ func TestExport_ContextCancellation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New() error = %v", err)
 	}
-	defer exporter.Shutdown(context.Background())
+	defer func() { _ = exporter.Shutdown(context.Background()) }()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
@@ -242,6 +242,7 @@ func TestExport_ConnectionFailure(t *testing.T) {
 	// Point at an address with nothing listening.
 	exporter, err := New("127.0.0.1:1", testLogger(),
 		WithInsecure(),
+		//nolint:staticcheck // WithBlock/WithTimeout drive the connection-failure assertions below.
 		WithDialOptions(grpc.WithBlock(), grpc.WithTimeout(500*time.Millisecond)),
 	)
 	// Connection failure might happen at New() or at Export() depending on dial behavior.
@@ -249,7 +250,7 @@ func TestExport_ConnectionFailure(t *testing.T) {
 		// Acceptable — can't connect.
 		return
 	}
-	defer exporter.Shutdown(context.Background())
+	defer func() { _ = exporter.Shutdown(context.Background()) }()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
 	defer cancel()
@@ -286,7 +287,7 @@ func TestWithInsecure(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New() with WithInsecure error = %v", err)
 	}
-	defer exporter.Shutdown(context.Background())
+	defer func() { _ = exporter.Shutdown(context.Background()) }()
 
 	if err := exporter.Export(context.Background(), testBatch()); err != nil {
 		t.Fatalf("Export() error = %v", err)
@@ -302,7 +303,7 @@ func TestResourceGroupingViaGRPC(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New() error = %v", err)
 	}
-	defer exporter.Shutdown(context.Background())
+	defer func() { _ = exporter.Shutdown(context.Background()) }()
 
 	batch := domain.TraceBatch{
 		Traces: []domain.Trace{

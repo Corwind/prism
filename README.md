@@ -31,7 +31,7 @@ Your Application                 Prism                     OTLP Backend
 
 ### Prerequisites
 
-- [Go 1.24+](https://go.dev/dl/) (for building from source)
+- [Go 1.26+](https://go.dev/dl/) (for building from source)
 - An OTLP-compatible backend (e.g. [OpenTelemetry Collector](https://opentelemetry.io/docs/collector/), [ClickHouse](https://clickhouse.com/), [Jaeger](https://www.jaegertracing.io/))
 
 ### Build from source
@@ -193,7 +193,7 @@ Prism exposes the same API surface as the Datadog Agent trace intake:
 
 ### Prerequisites
 
-- Go 1.24+
+- Go 1.26+
 - [golangci-lint](https://golangci-lint.run/) (for linting)
 
 ### Common commands

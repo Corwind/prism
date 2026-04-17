@@ -152,7 +152,7 @@ func (e *Exporter) doSend(ctx context.Context, body []byte) error {
 		// Network errors are retryable.
 		return &retryableError{err: err}
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		return nil

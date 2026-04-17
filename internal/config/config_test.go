@@ -8,7 +8,7 @@ import (
 )
 
 func TestLoad_RequiresOTLPEndpoint(t *testing.T) {
-	os.Unsetenv("PRISM_OTLP_ENDPOINT")
+	_ = os.Unsetenv("PRISM_OTLP_ENDPOINT")
 	_, err := config.Load()
 	if err == nil {
 		t.Error("expected error when PRISM_OTLP_ENDPOINT is not set")
