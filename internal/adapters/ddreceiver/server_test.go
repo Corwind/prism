@@ -13,6 +13,8 @@ import (
 	"testing"
 
 	"prism/internal/domain"
+
+	"github.com/vmihailenco/msgpack/v5"
 )
 
 // mockIngester records calls to Ingest for test assertions.
@@ -331,5 +333,96 @@ func TestServer_PostRemoteConfig(t *testing.T) {
 
 	if w.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d", w.Code)
+	}
+}
+
+type mockStatsIngester struct {
+	mu       sync.Mutex
+	payloads []domain.StatsPayload
+	err      error
+}
+
+func (m *mockStatsIngester) IngestStats(_ context.Context, p domain.StatsPayload) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.payloads = append(m.payloads, p)
+	return m.err
+}
+
+func TestServer_PutStats_WithIngester(t *testing.T) {
+	traceIngester := &mockIngester{}
+	statsIngester := &mockStatsIngester{}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	srv := New(":0", traceIngester, logger, WithStatsIngester(statsIngester))
+
+	raw, err := msgpack.Marshal(map[string]any{
+		"Hostname": "app-1",
+		"Env":      "local",
+		"Stats": []map[string]any{
+			{
+				"Start":    uint64(1000),
+				"Duration": uint64(10_000_000_000),
+				"Stats": []map[string]any{
+					{
+						"Service":      "api",
+						"Name":         "http.request",
+						"Resource":     "GET /ping",
+						"Hits":         uint64(3),
+						"TopLevelHits": uint64(3),
+						"Duration":     uint64(30_000_000),
+					},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal msgpack: %v", err)
+	}
+
+	var gzBuf bytes.Buffer
+	gz := gzip.NewWriter(&gzBuf)
+	if _, err := gz.Write(raw); err != nil {
+		t.Fatalf("gzip write: %v", err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatalf("gzip close: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodPut, "/v0.6/stats", &gzBuf)
+	req.Header.Set("Content-Encoding", "gzip")
+	req.Header.Set("Datadog-Meta-Lang", "go")
+	w := httptest.NewRecorder()
+	srv.server.Handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+
+	statsIngester.mu.Lock()
+	defer statsIngester.mu.Unlock()
+	if len(statsIngester.payloads) != 1 {
+		t.Fatalf("expected 1 ingested stats payload, got %d", len(statsIngester.payloads))
+	}
+	p := statsIngester.payloads[0]
+	if p.Lang != "go" {
+		t.Errorf("Lang = %q, want go (from header)", p.Lang)
+	}
+	if len(p.Buckets) != 1 || len(p.Buckets[0].Groups) != 1 || p.Buckets[0].Groups[0].Hits != 3 {
+		t.Errorf("unexpected ingested stats payload: %+v", p)
+	}
+}
+
+func TestServer_PutStats_InvalidBody(t *testing.T) {
+	traceIngester := &mockIngester{}
+	statsIngester := &mockStatsIngester{}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	srv := New(":0", traceIngester, logger, WithStatsIngester(statsIngester))
+
+	req := httptest.NewRequest(http.MethodPut, "/v0.6/stats", bytes.NewReader([]byte{0xc1}))
+	w := httptest.NewRecorder()
+	srv.server.Handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid msgpack, got %d", w.Code)
 	}
 }

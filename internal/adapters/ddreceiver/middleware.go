@@ -37,6 +37,16 @@ var (
 		Name: "prism_decode_errors_total",
 		Help: "Total decode errors by version.",
 	}, []string{"version"})
+
+	StatsBucketsReceivedTotal = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "prism_stats_buckets_received_total",
+		Help: "Total Datadog stats buckets received.",
+	})
+
+	StatsGroupsReceivedTotal = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "prism_stats_groups_received_total",
+		Help: "Total Datadog stats groups received.",
+	})
 )
 
 // statusRecorder wraps http.ResponseWriter to capture the status code.

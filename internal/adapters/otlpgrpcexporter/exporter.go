@@ -12,6 +12,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
+	colmetricspb "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
 	coltracepb "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -31,13 +32,27 @@ var (
 		Name: "prism_grpc_spans_exported_total",
 		Help: "Total number of spans successfully exported via gRPC.",
 	})
+	grpcMetricsExportDuration = promauto.NewHistogram(prometheus.HistogramOpts{
+		Name:    "prism_grpc_metrics_export_duration_seconds",
+		Help:    "Duration of gRPC OTLP metrics export calls.",
+		Buckets: prometheus.DefBuckets,
+	})
+	grpcMetricsExportErrors = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "prism_grpc_metrics_export_errors_total",
+		Help: "Total number of failed gRPC OTLP metrics export attempts.",
+	})
+	grpcMetricsSeriesExported = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "prism_grpc_metrics_series_exported_total",
+		Help: "Total number of cumulative stats series successfully exported via gRPC.",
+	})
 )
 
-// Exporter sends OTLP trace data over gRPC.
+// Exporter sends OTLP trace and metric data over gRPC.
 type Exporter struct {
-	conn   *grpc.ClientConn
-	client coltracepb.TraceServiceClient
-	logger *slog.Logger
+	conn          *grpc.ClientConn
+	client        coltracepb.TraceServiceClient
+	metricsClient colmetricspb.MetricsServiceClient
+	logger        *slog.Logger
 }
 
 // Option configures the Exporter.
@@ -77,9 +92,10 @@ func New(target string, logger *slog.Logger, opts ...Option) (*Exporter, error) 
 	}
 
 	return &Exporter{
-		conn:   conn,
-		client: coltracepb.NewTraceServiceClient(conn),
-		logger: logger,
+		conn:          conn,
+		client:        coltracepb.NewTraceServiceClient(conn),
+		metricsClient: colmetricspb.NewMetricsServiceClient(conn),
+		logger:        logger,
 	}, nil
 }
 
@@ -101,6 +117,26 @@ func (e *Exporter) Export(ctx context.Context, batch domain.TraceBatch) error {
 	}
 
 	grpcSpansExported.Add(float64(batch.TotalSpans()))
+	return nil
+}
+
+// ExportStats converts the cumulative stats batch to OTLP metrics and sends it via gRPC.
+func (e *Exporter) ExportStats(ctx context.Context, batch domain.CumulativeStatsBatch) error {
+	timer := prometheus.NewTimer(grpcMetricsExportDuration)
+	defer timer.ObserveDuration()
+
+	md := otlp.ConvertStatsBatch(batch)
+	req := &colmetricspb.ExportMetricsServiceRequest{
+		ResourceMetrics: md.ResourceMetrics,
+	}
+
+	_, err := e.metricsClient.Export(ctx, req)
+	if err != nil {
+		grpcMetricsExportErrors.Inc()
+		return fmt.Errorf("otlpgrpcexporter: export metrics: %w", err)
+	}
+
+	grpcMetricsSeriesExported.Add(float64(len(batch.Series)))
 	return nil
 }
 
