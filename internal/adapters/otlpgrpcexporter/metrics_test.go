@@ -37,8 +37,8 @@ func TestExporter_ExportStats_Success(t *testing.T) {
 	srv := grpc.NewServer()
 	colmetricspb.RegisterMetricsServiceServer(srv, svc)
 	go func() {
-		if err := srv.Serve(ln); err != nil && err != grpc.ErrServerStopped {
-			t.Errorf("serve: %v", err)
+		if serveErr := srv.Serve(ln); serveErr != nil && serveErr != grpc.ErrServerStopped {
+			t.Errorf("serve: %v", serveErr)
 		}
 	}()
 	defer srv.GracefulStop()
