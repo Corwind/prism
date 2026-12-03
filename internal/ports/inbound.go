@@ -13,3 +13,8 @@ import (
 type TraceIngester interface {
 	Ingest(ctx context.Context, batch domain.TraceBatch) error
 }
+
+// StatsIngester is the inbound port for Datadog v0.6 client trace stats.
+type StatsIngester interface {
+	IngestStats(ctx context.Context, payload domain.StatsPayload) error
+}

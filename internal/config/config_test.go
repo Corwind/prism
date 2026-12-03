@@ -96,3 +96,40 @@ func TestLoad_CustomValues(t *testing.T) {
 		t.Errorf("MaxBodySize = %d, want %d", cfg.MaxBodySize, 5242880)
 	}
 }
+
+func TestLoad_MetricsEndpointDerivation(t *testing.T) {
+	t.Run("http derives /v1/metrics from /v1/traces", func(t *testing.T) {
+		t.Setenv("PRISM_OTLP_ENDPOINT", "http://localhost:4318/v1/traces")
+		cfg, err := config.Load()
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if cfg.OTLPMetricsEndpoint != "http://localhost:4318/v1/metrics" {
+			t.Errorf("OTLPMetricsEndpoint = %q, want http://localhost:4318/v1/metrics", cfg.OTLPMetricsEndpoint)
+		}
+	})
+
+	t.Run("grpc reuses OTLPEndpoint", func(t *testing.T) {
+		t.Setenv("PRISM_OTLP_PROTOCOL", "grpc")
+		t.Setenv("PRISM_OTLP_ENDPOINT", "otel-collector:4317")
+		cfg, err := config.Load()
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if cfg.OTLPMetricsEndpoint != "otel-collector:4317" {
+			t.Errorf("OTLPMetricsEndpoint = %q, want otel-collector:4317", cfg.OTLPMetricsEndpoint)
+		}
+	})
+
+	t.Run("explicit override wins", func(t *testing.T) {
+		t.Setenv("PRISM_OTLP_ENDPOINT", "http://localhost:4318/v1/traces")
+		t.Setenv("PRISM_OTLP_METRICS_ENDPOINT", "http://metrics-host:4318/v1/metrics")
+		cfg, err := config.Load()
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if cfg.OTLPMetricsEndpoint != "http://metrics-host:4318/v1/metrics" {
+			t.Errorf("OTLPMetricsEndpoint = %q, want http://metrics-host:4318/v1/metrics", cfg.OTLPMetricsEndpoint)
+		}
+	})
+}

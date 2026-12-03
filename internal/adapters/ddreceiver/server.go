@@ -30,14 +30,20 @@ func WithWriteTimeout(d time.Duration) Option {
 	return func(s *Server) { s.writeTimeout = d }
 }
 
+// WithStatsIngester configures the handler for Datadog v0.6 client stats.
+func WithStatsIngester(ingester ports.StatsIngester) Option {
+	return func(s *Server) { s.statsIngester = ingester }
+}
+
 // Server is the HTTP server that receives Datadog trace payloads.
 type Server struct {
-	addr         string
-	ingester     ports.TraceIngester
-	logger       *slog.Logger
-	server       *http.Server
-	readTimeout  time.Duration
-	writeTimeout time.Duration
+	addr          string
+	ingester      ports.TraceIngester
+	statsIngester ports.StatsIngester
+	logger        *slog.Logger
+	server        *http.Server
+	readTimeout   time.Duration
+	writeTimeout  time.Duration
 }
 
 // New creates a new Server with the given address, ingester, logger, and options.
@@ -150,13 +156,13 @@ func (s *Server) handleV04Traces(w http.ResponseWriter, r *http.Request) {
 	}
 
 	batch := domain.TraceBatch{
-		Traces:         traces,
-		TracerLanguage: r.Header.Get("Datadog-Meta-Lang"),
-		TracerVersion:  r.Header.Get("Datadog-Meta-Tracer-Version"),
+		Traces:          traces,
+		TracerLanguage:  r.Header.Get("Datadog-Meta-Lang"),
+		TracerVersion:   r.Header.Get("Datadog-Meta-Tracer-Version"),
 		LanguageVersion: r.Header.Get("Datadog-Meta-Lang-Version"),
-		RuntimeID:      r.Header.Get("Datadog-Meta-Lang-Interpreter"),
-		ContainerID:    r.Header.Get("Datadog-Container-ID"),
-		Hostname:       r.Header.Get("Datadog-Meta-Hostname"),
+		RuntimeID:       r.Header.Get("Datadog-Meta-Lang-Interpreter"),
+		ContainerID:     r.Header.Get("Datadog-Container-ID"),
+		Hostname:        r.Header.Get("Datadog-Meta-Hostname"),
 	}
 
 	TracesReceivedTotal.WithLabelValues("v0.4").Add(float64(len(traces)))
@@ -217,11 +223,53 @@ func (s *Server) handleV10Traces(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
-	// Accept and discard stats payload, but limit the read to prevent abuse.
-	// Copy/Close errors here are informational only — we always ack with 200.
 	body := http.MaxBytesReader(w, r.Body, MaxBodySize)
-	_, _ = io.Copy(io.Discard, body)
 	defer s.logClose("stats body", body)
+
+	if s.statsIngester == nil {
+		_, _ = io.Copy(io.Discard, body)
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+
+	reader, err := decompressBody(r, body)
+	if err != nil {
+		DecodeErrorsTotal.WithLabelValues("v0.6").Inc()
+		http.Error(w, "gzip decompress error: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	defer s.logClose("stats decompress reader", reader)
+
+	payload, err := DecodeV06Stats(reader)
+	if err != nil {
+		DecodeErrorsTotal.WithLabelValues("v0.6").Inc()
+		http.Error(w, "decode error: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	// Supplement metadata from headers when payload fields are empty.
+	if payload.Lang == "" {
+		payload.Lang = r.Header.Get("Datadog-Meta-Lang")
+	}
+	if payload.TracerVersion == "" {
+		payload.TracerVersion = r.Header.Get("Datadog-Meta-Tracer-Version")
+	}
+	if payload.ContainerID == "" {
+		payload.ContainerID = r.Header.Get("Datadog-Container-ID")
+	}
+	if payload.Hostname == "" {
+		payload.Hostname = r.Header.Get("Datadog-Meta-Hostname")
+	}
+
+	StatsBucketsReceivedTotal.Add(float64(len(payload.Buckets)))
+	StatsGroupsReceivedTotal.Add(float64(payload.TotalGroups()))
+
+	if err := s.statsIngester.IngestStats(r.Context(), payload); err != nil {
+		s.logger.Error("stats ingest error", "error", err)
+		http.Error(w, "ingest error", http.StatusInternalServerError)
+		return
+	}
+
 	w.WriteHeader(http.StatusOK)
 }
 

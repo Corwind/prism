@@ -3,8 +3,10 @@ package config
 
 import (
 	"fmt"
+	"net/url"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -17,10 +19,11 @@ type Config struct {
 	MaxBodySize  int64
 
 	// Exporter settings.
-	OTLPEndpoint  string
-	OTLPProtocol  string // "http" (default) or "grpc"
-	OTLPInsecure  bool
-	ExportTimeout time.Duration
+	OTLPEndpoint        string
+	OTLPMetricsEndpoint string
+	OTLPProtocol        string // "http" (default) or "grpc"
+	OTLPInsecure        bool
+	ExportTimeout       time.Duration
 
 	// Logging.
 	LogLevel  string
@@ -33,17 +36,18 @@ type Config struct {
 // Load reads configuration from environment variables with sensible defaults.
 func Load() (Config, error) {
 	cfg := Config{
-		ReceiverAddr:  envOrDefault("PRISM_RECEIVER_ADDR", ":8126"),
-		ReadTimeout:   envDurationOrDefault("PRISM_READ_TIMEOUT", 30*time.Second),
-		WriteTimeout:  envDurationOrDefault("PRISM_WRITE_TIMEOUT", 30*time.Second),
-		MaxBodySize:   envInt64OrDefault("PRISM_MAX_BODY_SIZE", 10*1024*1024),
-		OTLPEndpoint:  os.Getenv("PRISM_OTLP_ENDPOINT"),
-		OTLPProtocol:  envOrDefault("PRISM_OTLP_PROTOCOL", "http"),
-		OTLPInsecure:  envBoolOrDefault("PRISM_OTLP_INSECURE", true),
-		ExportTimeout: envDurationOrDefault("PRISM_EXPORT_TIMEOUT", 30*time.Second),
-		LogLevel:      envOrDefault("PRISM_LOG_LEVEL", "info"),
-		LogFormat:     envOrDefault("PRISM_LOG_FORMAT", "json"),
-		MetricsAddr:   envOrDefault("PRISM_METRICS_ADDR", ":9090"),
+		ReceiverAddr:        envOrDefault("PRISM_RECEIVER_ADDR", ":8126"),
+		ReadTimeout:         envDurationOrDefault("PRISM_READ_TIMEOUT", 30*time.Second),
+		WriteTimeout:        envDurationOrDefault("PRISM_WRITE_TIMEOUT", 30*time.Second),
+		MaxBodySize:         envInt64OrDefault("PRISM_MAX_BODY_SIZE", 10*1024*1024),
+		OTLPEndpoint:        os.Getenv("PRISM_OTLP_ENDPOINT"),
+		OTLPMetricsEndpoint: os.Getenv("PRISM_OTLP_METRICS_ENDPOINT"),
+		OTLPProtocol:        envOrDefault("PRISM_OTLP_PROTOCOL", "http"),
+		OTLPInsecure:        envBoolOrDefault("PRISM_OTLP_INSECURE", true),
+		ExportTimeout:       envDurationOrDefault("PRISM_EXPORT_TIMEOUT", 30*time.Second),
+		LogLevel:            envOrDefault("PRISM_LOG_LEVEL", "info"),
+		LogFormat:           envOrDefault("PRISM_LOG_FORMAT", "json"),
+		MetricsAddr:         envOrDefault("PRISM_METRICS_ADDR", ":9090"),
 	}
 
 	if cfg.OTLPEndpoint == "" {
@@ -53,7 +57,30 @@ func Load() (Config, error) {
 		return cfg, fmt.Errorf("PRISM_OTLP_PROTOCOL must be \"http\" or \"grpc\", got %q", cfg.OTLPProtocol)
 	}
 
+	if cfg.OTLPMetricsEndpoint == "" {
+		if cfg.OTLPProtocol == "grpc" {
+			cfg.OTLPMetricsEndpoint = cfg.OTLPEndpoint
+		} else {
+			cfg.OTLPMetricsEndpoint = deriveHTTPMetricsEndpoint(cfg.OTLPEndpoint)
+		}
+	}
+
 	return cfg, nil
+}
+
+func deriveHTTPMetricsEndpoint(tracesEndpoint string) string {
+	if strings.HasSuffix(tracesEndpoint, "/v1/traces") {
+		return strings.TrimSuffix(tracesEndpoint, "/v1/traces") + "/v1/metrics"
+	}
+	u, err := url.Parse(tracesEndpoint)
+	if err != nil {
+		return ""
+	}
+	if u.Path == "" || u.Path == "/" {
+		u.Path = "/v1/metrics"
+		return u.String()
+	}
+	return ""
 }
 
 func envOrDefault(key, def string) string {
